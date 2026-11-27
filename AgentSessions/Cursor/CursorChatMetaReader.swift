@@ -19,6 +19,7 @@ struct CursorSessionMeta {
     /// Telemetry uses this to bind a scan to the metadata it actually consumed,
     /// rather than relying only on a pathname stat.
     let metadataFingerprint: String
+    var subagentEvidence: CursorSubagentEvidence = .absent
 }
 
 /// Read-only metadata extraction from Cursor per-session chat SQLite databases.
@@ -29,6 +30,160 @@ struct CursorSessionMeta {
 ///
 /// Opens databases per call using SQLITE_OPEN_READONLY to avoid WAL lock contention.
 struct CursorChatMetaReader {
+
+    struct RelationshipScan {
+        var metadata: [CursorSessionMeta] = []
+        var evidence: [String: [CursorSubagentEvidence]] = [:]
+        var unavailableChildren: Set<String> = []
+        var proofs: [String: SessionFileStat] = [:]
+        var complete = true
+
+        func evidence(for id: String) -> [CursorSubagentEvidence] {
+            evidence[id] ?? [complete ? .absent : .unavailable]
+        }
+
+        /// An outage can retain a prior observation, but cannot authorize a new
+        /// relationship. The resolver separately requires a prior verified edge.
+        func retainingUnavailable(from prior: RelationshipScan?) -> RelationshipScan {
+            guard let prior else { return self }
+            var copy = self
+            for (id, old) in prior.evidence {
+                let current = evidence(for: id)
+                if current.allSatisfy({ $0 == .unavailable }) {
+                    if prior.metadata.contains(where: {
+                        UUID(uuidString: $0.agentId)?.uuidString.lowercased() == id &&
+                            !CursorChatMetaReader.safeRelationshipPath(URL(fileURLWithPath: $0.dbPath))
+                    }) {
+                        copy.evidence[id] = [.invalid]
+                        continue
+                    }
+                    copy.evidence[id] = old
+                    copy.unavailableChildren.insert(id)
+                    // A DB-only verified child has no JSONL row to retain.
+                    // Keep its old display metadata during the same outage.
+                    if old.contains(where: { if case .valid = $0 { return true }; return false }),
+                       !copy.metadata.contains(where: { UUID(uuidString: $0.agentId)?.uuidString.lowercased() == id }) {
+                        copy.metadata.append(contentsOf: prior.metadata.filter {
+                            UUID(uuidString: $0.agentId)?.uuidString.lowercased() == id
+                        })
+                    }
+                }
+            }
+            return copy
+        }
+
+        var isCurrent: Bool {
+            proofs.allSatisfy { path, proof in
+                CursorChatMetaReader.relationshipFileProof(URL(fileURLWithPath: path)) == proof
+            }
+        }
+    }
+
+    /// One bounded read per discovered chat store. Invalid and unreadable
+    /// headers remain observations; dropping them would enable path fallback.
+    static func scanRelationshipMeta(customRoot: String?, candidateIDs: Set<String>? = nil) -> RelationshipScan {
+        var scan = RelationshipScan()
+        let root = CursorBackendDetector.chatsRoot(customRoot: customRoot)
+        let fm = FileManager.default
+        guard safeRelationshipPath(root) else { scan.complete = false; return scan }
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: root.path, isDirectory: &isDirectory) else {
+            // A missing chats directory is authoritative only when its parent
+            // can be read. Permission/I/O failures are not proof of absence.
+            scan.complete = (try? fm.contentsOfDirectory(atPath: root.deletingLastPathComponent().path)) != nil
+            if let proof = relationshipFileProof(root.deletingLastPathComponent()) {
+                scan.proofs[root.deletingLastPathComponent().path] = proof
+            }
+            return scan
+        }
+        guard isDirectory.boolValue,
+              let workspaces = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil),
+              let rootProof = relationshipFileProof(root) else {
+            scan.complete = false; return scan
+        }
+        scan.proofs[root.path] = rootProof
+        for workspace in workspaces where !workspace.lastPathComponent.hasPrefix(".") {
+            guard safeRelationshipPath(workspace),
+                  let entries = try? fm.contentsOfDirectory(at: workspace, includingPropertiesForKeys: nil),
+                  let workspaceProof = relationshipFileProof(workspace) else {
+                scan.complete = false; continue
+            }
+            scan.proofs[workspace.path] = workspaceProof
+            for entry in entries {
+                guard let uuid = UUID(uuidString: entry.lastPathComponent) else { continue }
+                let id = uuid.uuidString.lowercased()
+                if let candidateIDs, !candidateIDs.contains(id) { continue }
+                let db = entry.appendingPathComponent("store.db")
+                guard safeRelationshipPath(db) else {
+                    scan.evidence[id, default: []].append(.invalid)
+                    continue
+                }
+                guard !Task.isCancelled,
+                      let before = relationshipFileProof(db) else {
+                    if !Task.isCancelled,
+                       let names = try? fm.contentsOfDirectory(atPath: entry.path),
+                       !names.contains("store.db"), let proof = relationshipFileProof(entry) {
+                        scan.evidence[id, default: []].append(.absent)
+                        scan.proofs[entry.path] = proof
+                        continue
+                    }
+                    scan.evidence[id, default: []].append(.unavailable)
+                    scan.unavailableChildren.insert(id)
+                    continue
+                }
+                let result = readMetaResult(dbPath: db.path, workspaceHash: workspace.lastPathComponent)
+                guard before == relationshipFileProof(db) else {
+                    scan.evidence[id, default: []].append(.unavailable)
+                    scan.unavailableChildren.insert(id)
+                    continue
+                }
+                scan.proofs[db.path] = before
+                switch result {
+                case .valid(let meta):
+                    guard UUID(uuidString: meta.agentId) == uuid else {
+                        scan.evidence[id, default: []].append(.invalid); continue
+                    }
+                    scan.metadata.append(meta)
+                    scan.evidence[id, default: []].append(meta.subagentEvidence)
+                case .invalid:
+                    scan.evidence[id, default: []].append(.invalid)
+                case .unavailable:
+                    scan.evidence[id, default: []].append(.unavailable)
+                    scan.unavailableChildren.insert(id)
+                }
+            }
+        }
+        if Task.isCancelled { scan.complete = false }
+        return scan
+    }
+
+    static func safeRelationshipPath(_ url: URL) -> Bool {
+        CursorBackendDetector.normalizedSystemAliasPath(url.path) ==
+            CursorBackendDetector.normalizedSystemAliasPath(url.resolvingSymlinksInPath().standardizedFileURL.path)
+    }
+
+    private static func relationshipFileProof(_ url: URL) -> SessionFileStat? {
+        guard safeRelationshipPath(url), let proof = SessionFileStat.precise(from: url) else { return nil }
+        let wal = URL(fileURLWithPath: url.path + "-wal")
+        let walProof = SessionFileStat.precise(from: wal)
+        return SessionFileStat(mtime: proof.mtime, size: proof.size,
+            fingerprint: "\(proof.fingerprint ?? ""):\(proof.changeTime ?? 0):wal:\(String(describing: walProof))")
+    }
+
+    static func subagentEvidence(in object: [String: Any]) -> CursorSubagentEvidence {
+        guard let raw = object["subagentInfo"] else { return .absent }
+        guard let info = raw as? [String: Any] else { return .invalid }
+        func text(_ key: String) -> String? {
+            guard let value = info[key] as? String else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard let parent = text("parentAgentId").flatMap(UUID.init(uuidString:)),
+              let root = text("rootParentAgentId").flatMap(UUID.init(uuidString:)),
+              let call = text("toolCallId"), let type = text("typeName") else { return .invalid }
+        return .valid(CursorSubagentInfo(parentAgentID: parent.uuidString.lowercased(),
+            rootParentAgentID: root.uuidString.lowercased(), toolCallID: call, typeName: type))
+    }
 
     /// Cursor's metadata value is a small session header. Keep malformed or
     /// unexpectedly large values from turning a cancellation into an unbounded
@@ -105,11 +260,31 @@ struct CursorChatMetaReader {
 
     // MARK: - Internal
 
+    private enum MetaReadResult {
+        case valid(CursorSessionMeta)
+        case invalid
+        case unavailable
+    }
+
+    private static func failure(_ db: OpaquePointer?) -> MetaReadResult {
+        switch sqlite3_errcode(db) {
+        case SQLITE_CORRUPT, SQLITE_NOTADB, SQLITE_SCHEMA, SQLITE_ERROR, SQLITE_TOOBIG:
+            return .invalid
+        default:
+            return .unavailable
+        }
+    }
+
     private static func readMeta(dbPath: String, workspaceHash: String) -> CursorSessionMeta? {
+        if case .valid(let meta) = readMetaResult(dbPath: dbPath, workspaceHash: workspaceHash) { return meta }
+        return nil
+    }
+
+    private static func readMetaResult(dbPath: String, workspaceHash: String) -> MetaReadResult {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
             sqlite3_close(db)
-            return nil
+            return .unavailable
         }
         defer { sqlite3_close(db) }
 
@@ -117,32 +292,33 @@ struct CursorChatMetaReader {
         // sqlite3_column_bytes check is still required, but by itself it can
         // run after SQLite has already materialized an oversized TEXT value.
         guard sqlite3_limit(db, SQLITE_LIMIT_LENGTH, Int32(sqliteTextLengthLimit)) > 0 else {
-            return nil
+            return .invalid
         }
 
         // Meta table has key TEXT PRIMARY KEY, value TEXT.
         // The main metadata is stored at key "0" as hex-encoded JSON.
         var stmt: OpaquePointer?
         let sql = "SELECT value FROM meta WHERE key = '0' LIMIT 1;"
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return failure(db) }
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let step = sqlite3_step(stmt)
+        guard step == SQLITE_ROW else { return step == SQLITE_DONE ? .invalid : failure(db) }
 
-        guard let rawPtr = sqlite3_column_text(stmt, 0) else { return nil }
+        guard let rawPtr = sqlite3_column_text(stmt, 0) else { return .invalid }
         let rawByteCount = Int(sqlite3_column_bytes(stmt, 0))
         guard rawByteCount > 0,
               rawByteCount <= maximumMetadataHexBytes,
-              !Task.isCancelled else { return nil }
+              !Task.isCancelled else { return .invalid }
         let hexBytes = UnsafeBufferPointer(start: rawPtr, count: rawByteCount)
         let hexString = String(decoding: hexBytes, as: UTF8.self)
 
         // Decode hex → JSON bytes → parse
-        guard let jsonData = dataFromHex(hexString) else { return nil }
-        guard !Task.isCancelled else { return nil }
-        guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return nil }
-        guard !Task.isCancelled else { return nil }
+        guard let jsonData = dataFromHex(hexString) else { return .invalid }
+        guard !Task.isCancelled else { return .invalid }
+        guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return .invalid }
+        guard !Task.isCancelled else { return .invalid }
 
-        guard let agentId = obj["agentId"] as? String else { return nil }
+        guard let agentId = obj["agentId"] as? String else { return .invalid }
         let name = obj["name"] as? String ?? ""
         let mode = obj["mode"] as? String ?? "default"
         let lastUsedModel = obj["lastUsedModel"] as? String ?? "default"
@@ -154,7 +330,7 @@ struct CursorChatMetaReader {
             createdAt = Date(timeIntervalSince1970: ts / 1000.0)
         }
 
-        return CursorSessionMeta(
+        return .valid(CursorSessionMeta(
             agentId: agentId,
             name: name,
             createdAt: createdAt,
@@ -163,8 +339,9 @@ struct CursorChatMetaReader {
             workspaceHash: workspaceHash,
             dbPath: dbPath,
             metadataBytes: UInt64(rawByteCount),
-            metadataFingerprint: SHA256.hash(data: jsonData).map { String(format: "%02x", $0) }.joined()
-        )
+            metadataFingerprint: SHA256.hash(data: jsonData).map { String(format: "%02x", $0) }.joined(),
+            subagentEvidence: subagentEvidence(in: obj)
+        ))
     }
 
     // MARK: - Hex Decoding

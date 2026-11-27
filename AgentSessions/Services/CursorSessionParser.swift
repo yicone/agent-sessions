@@ -1089,6 +1089,15 @@ enum CursorACPStoreReader {
             return storeFailure()
         }
 
+        // Only the known root field is reference evidence. Never search tool
+        // payloads, arbitrary strings, or unreachable blobs for child paths.
+        var references: [String] = []
+        for bytes in rootMessage.dataFields(number: 18) {
+            if let searchBudget, !searchBudget.visit() { return .invalid }
+            guard let path = String(data: bytes, encoding: .utf8) else { return .invalid }
+            if let searchBudget, !searchBudget.retain(path) { return .invalid }
+            references.append(path)
+        }
         var events: [SessionEvent] = []
         var hasOmissions = false
         for (turnIndex, turnIDData) in rootMessage.dataFields(number: 8).enumerated() {
@@ -1189,6 +1198,9 @@ enum CursorACPStoreReader {
                               originSource: "acp-persisted",
                               surface: .acp)
         session.sourceSearchHasOmissions = hasOmissions
+        session.cursorACPReferences = references
+        session.cursorSubagentEvidence = CursorChatMetaReader.subagentEvidence(in: rootJSON)
+        session.sourceFileStat = parsedLogicalStat
         return .valid(session)
     }
 
@@ -1196,8 +1208,10 @@ enum CursorACPStoreReader {
     /// and search ingest notice writes that do not change `store.db`'s own stat.
     static func logicalFileStat(at url: URL) -> SessionFileStat? {
         guard isACPStore(url) else { return nil }
-        let files = [url,
-                     url.deletingLastPathComponent().appendingPathComponent("meta.json"),
+        // The descriptor-bound snapshot and archive authority token use this
+        // same meta/DB/WAL ordering.
+        let files = [url.deletingLastPathComponent().appendingPathComponent("meta.json"),
+                     url,
                      URL(fileURLWithPath: url.path + "-wal")]
         var total: Int64 = 0
         var latest = Date.distantPast
@@ -1754,6 +1768,7 @@ enum CursorACPStoreReader {
             try FileManager.default.createDirectory(at: snapshotDataRoot,
                                                      withIntermediateDirectories: true)
 
+            let before = try liveCompanionSet(from: binding.dataDescriptor)
             var totalSize: Int64 = 0
             var latestMtime = Date.distantPast
             for entry in manifest.entries {
@@ -1773,12 +1788,19 @@ enum CursorACPStoreReader {
                   manifest.entries.contains(where: { $0.relativePath == "meta.json" }) else {
                 throw SnapshotCopyFailure.invalid
             }
+            let after = try liveCompanionSet(from: binding.dataDescriptor)
+            guard before == after else { throw SnapshotCopyFailure.unavailable }
+            let fingerprints = [after.metadata, after.database, after.wal].enumerated().map { index, file in
+                guard let file else { return "\(index)=missing" }
+                return "\(index)=\(file.device):\(file.inode):\(file.size):\(file.mtimeSeconds):\(file.mtimeNanoseconds)"
+            }
             let storeURL = snapshotDataRoot.appendingPathComponent("store.db", isDirectory: false)
             return .snapshot(ArchiveParseSnapshot(
                 rootURL: snapshotRoot,
                 storeURL: storeURL,
                 logicalStat: SessionFileStat(mtime: Int64(latestMtime.timeIntervalSince1970),
-                                              size: totalSize)
+                                              size: totalSize,
+                                              fingerprint: fingerprints.joined(separator: "|"))
             ))
         } catch let failure as SnapshotCopyFailure {
             try? FileManager.default.removeItem(at: snapshotRoot)

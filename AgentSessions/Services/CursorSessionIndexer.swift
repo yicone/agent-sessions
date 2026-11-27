@@ -49,6 +49,8 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
     private let progressThrottler = ProgressThrottler()
     private var cancellables = Set<AnyCancellable>()
     private var refreshToken = UUID()
+    private var relationshipRevision = UUID()
+    private var relationshipMetadata: CursorChatMetaReader.RelationshipScan?
     private var reloadingSessionIDs: Set<String> = []
     private let reloadLock = NSLock()
     private var lastFullReloadFileStatsBySessionID: [String: SessionFileStat] = [:]
@@ -153,6 +155,11 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
         let prio: TaskPriority = FeatureFlags.lowerQoSForBackgroundIngest ? .utility : requestedPriority
         let capturedCustomRoot = current.isEmpty ? nil : current
         let currentACPRoot = Self.normalizedCursorPath(discovery.acpSessionsRoot())
+        let priorRelationshipSessions = overrideChanged ? [] : allSessions
+        let priorRelationshipMetadata = overrideChanged ? nil : relationshipMetadata
+        let capturedDiscovery = self.discovery
+        let capturedAuthority = Self.normalizedCursorAuthorityPath(for: current)
+        let capturedRootIdentity = capturedDiscovery.acpSessionsRootIdentity()
         let priorACPSessions = overrideChanged
             ? []
             : allSessions.filter { session in
@@ -195,7 +202,9 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
             var transcriptSessions = scanResult.sessions
 
             // Step 2: Read chat DB metadata
-            let metaList = CursorChatMetaReader.listSessionMeta(customRoot: capturedCustomRoot)
+            let relationshipScan = CursorChatMetaReader.scanRelationshipMeta(customRoot: capturedCustomRoot)
+                .retainingUnavailable(from: priorRelationshipMetadata)
+            let metaList = relationshipScan.metadata
             let metaByID = Dictionary(metaList.map { ($0.agentId, $0) }, uniquingKeysWith: { a, _ in a })
 
             // Step 3: Collect known project paths for workspace hash resolution
@@ -219,7 +228,8 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
             // ACP persistence is a separate graph and uses namespaced IDs. An
             // indeterminate root read is not authority to delete the previous
             // ACP projection, while a successfully read empty root is authoritative.
-            if let acpDBs = self.discovery.discoverACPSessionDBs() {
+            var unavailableParents: Set<String> = []
+            if let acpDBs = capturedDiscovery.discoverACPSessionDBs() {
                 var existingIDs = Set(transcriptSessions.map(\.id))
                 for db in acpDBs {
                     switch CursorACPStoreReader.parseWithAuthorityResult(at: db) {
@@ -236,6 +246,7 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
                             // SQLite/I/O failure did not prove that its old projection
                             // should be deleted. Preserve it until a later parse succeeds.
                             transcriptSessions.append(prior)
+                            unavailableParents.insert(prior.id)
                             existingIDs.insert(prior.id)
                         }
                     case .invalid:
@@ -248,6 +259,7 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
             } else {
                 let existingIDs = Set(transcriptSessions.map(\.id))
                 transcriptSessions.append(contentsOf: priorACPSessions.filter { !existingIDs.contains($0.id) })
+                unavailableParents.formUnion(priorACPSessions.map(\.id))
             }
 
             // Sort live Cursor surfaces first, then add archive-only fallbacks.
@@ -256,9 +268,22 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
             let sorted = SessionArchiveManager.shared.mergePinnedArchiveFallbacks(into: sortedLive,
                                                                                    source: .cursor)
 
+            let projection = Self.relationshipProjection(
+                sessions: sorted, customRoot: capturedCustomRoot, metadata: relationshipScan,
+                previous: priorRelationshipSessions, unavailableParents: unavailableParents)
             await MainActor.run {
                 guard self.refreshToken == token else { return }
-                self.allSessions = sorted
+                let configured = UserDefaults.standard.string(forKey: PreferencesKey.Paths.cursorSessionsRootOverride) ?? ""
+                guard Self.normalizedCursorAuthorityPath(for: configured) == capturedAuthority,
+                      capturedDiscovery.acpSessionsRootIdentity() == capturedRootIdentity,
+                      projection.isCurrent else {
+                    self.isIndexing = false
+                    self.launchPhase = .ready
+                    return
+                }
+                self.relationshipMetadata = projection.metadata
+                self.relationshipRevision = UUID()
+                self.allSessions = projection.sessions
                 self.isIndexing = false
                 self.filesProcessed = self.totalFiles
                 self.progressText = "Ready"
@@ -294,6 +319,7 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
     }
 
     func updateSession(_ updated: Session) {
+        relationshipRevision = UUID()
         if let idx = allSessions.firstIndex(where: { $0.id == updated.id }) {
             allSessions[idx] = updated
         }
@@ -319,17 +345,23 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
         reloadingSessionIDs.insert(id)
         reloadLock.unlock()
 
-        let reloadSnapshot: (session: Session?, refreshToken: UUID) = {
+        let reloadSnapshot: (session: Session?, refreshToken: UUID, sessions: [Session], metadata: CursorChatMetaReader.RelationshipScan?, relationshipRevision: UUID) = {
             if Thread.isMainThread {
-                return (self.allSessions.first(where: { $0.id == id }), self.refreshToken)
+                return (self.allSessions.first(where: { $0.id == id }), self.refreshToken, self.allSessions, self.relationshipMetadata, self.relationshipRevision)
             }
             var session: Session?
             var token = UUID()
+            var rows: [Session] = []
+            var metadata: CursorChatMetaReader.RelationshipScan?
+            var revision = UUID()
             DispatchQueue.main.sync {
                 session = self.allSessions.first(where: { $0.id == id })
                 token = self.refreshToken
+                rows = self.allSessions
+                metadata = self.relationshipMetadata
+                revision = self.relationshipRevision
             }
-            return (session, token)
+            return (session, token, rows, metadata, revision)
         }()
         let existingSnapshot = reloadSnapshot.session
         let reloadRefreshToken = reloadSnapshot.refreshToken
@@ -368,7 +400,8 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
                 }
                 return configuredDiscovery.acpSessionsRootIdentity()
             }()
-            guard (isACP || existing.filePath.lowercased().hasSuffix(".jsonl")),
+            let isChat = !isACP && url.lastPathComponent == "store.db"
+            guard (isACP || isChat || existing.filePath.lowercased().hasSuffix(".jsonl")),
                   FileManager.default.fileExists(atPath: existing.filePath) else { return }
 
             let preParseStat = Self.fileStat(for: url, isACP: isACP)
@@ -379,6 +412,7 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
             if force,
                reason != .manualRefresh,
                hasLoadedEvents,
+               !reloadSnapshot.sessions.contains(where: { $0.cursorACPVerifiedChild }),
                let preParseStat,
                let lastReloadStat,
                preParseStat == lastReloadStat {
@@ -437,6 +471,14 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
                         invalidLiveACP = false
                     }
                 }
+            } else if isChat {
+                if let meta = CursorChatMetaReader.sessionMeta(dbPath: url.path, expectedAgentID: id) {
+                    parsed = Self.sessionFromMeta(meta, knownProjectPaths: existing.cwd.map { [$0] } ?? [])
+                } else {
+                    parsed = nil
+                }
+                parsedAuthorityStat = nil
+                invalidLiveACP = false
             } else {
                 parsed = CursorSessionParser.parseFileFull(at: url, forcedID: id)
                 parsedAuthorityStat = nil
@@ -473,6 +515,52 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
             let liveAuthorityStable = !originatedFromLiveACP ||
                 (publicationAuthorityStat != nil && publicationAuthorityStat == postParseStat)
 
+            let relationshipRoot = UserDefaults.standard.string(forKey: PreferencesKey.Paths.cursorSessionsRootOverride) ?? ""
+            let relationshipDiscovery = CursorSessionDiscovery(customRoot: relationshipRoot.isEmpty ? nil : relationshipRoot)
+            let relationshipRootIdentity = relationshipDiscovery.acpSessionsRootIdentity()
+            let candidateIDs = Set(reloadSnapshot.sessions.filter { $0.source == .cursor }
+                .compactMap { CursorACPRelationshipResolver.rawID($0.id) })
+            let freshMetadata = CursorChatMetaReader.scanRelationshipMeta(customRoot: relationshipRoot.isEmpty ? nil : relationshipRoot,
+                candidateIDs: candidateIDs)
+                .retainingUnavailable(from: reloadSnapshot.metadata)
+            var graphRows = reloadSnapshot.sessions
+            if let parsed, let index = graphRows.firstIndex(where: { $0.id == id }) { graphRows[index] = parsed }
+            if invalidLiveACP { graphRows.removeAll { $0.id == id } }
+            // Revalidate all parent authorities, not only the selected child.
+            // Parent deletion/invalidity must revoke every dependent edge.
+            var unavailableParents: Set<String> = []
+            let currentParentPaths = relationshipDiscovery.discoverACPSessionDBs()
+            let pinnedParents = SessionArchiveManager.shared.mergePinnedArchiveFallbacks(into: [], source: .cursor)
+            func archiveFallback(_ id: String) -> Session? {
+                guard let fallback = pinnedParents.first(where: { $0.id == id }) else { return nil }
+                return CursorACPStoreReader.parse(at: URL(fileURLWithPath: fallback.filePath))
+            }
+            graphRows = graphRows.compactMap { row in
+                guard row.surface == .acp else { return row }
+                let parentURL = URL(fileURLWithPath: row.filePath)
+                if SessionArchiveManager.shared.isArchivedPrimary(session: row) {
+                    return CursorACPStoreReader.parse(at: parentURL)
+                }
+                guard let currentParentPaths else {
+                    unavailableParents.insert(row.id)
+                    return row
+                }
+                guard currentParentPaths.contains(where: {
+                    Self.normalizedCursorPath($0) == Self.normalizedCursorPath(parentURL)
+                }) else { return archiveFallback(row.id) }
+                switch CursorACPStoreReader.parseWithAuthorityResult(at: parentURL) {
+                case .valid(let fresh, _): return fresh
+                case .invalid: return archiveFallback(row.id)
+                case .unavailable:
+                    unavailableParents.insert(row.id)
+                    return row
+                }
+            }
+            let relationshipProjection = Self.relationshipProjection(
+                sessions: graphRows, customRoot: relationshipRoot.isEmpty ? nil : relationshipRoot,
+                metadata: freshMetadata, previous: reloadSnapshot.sessions,
+                unavailableParents: unavailableParents)
+
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer {
@@ -487,7 +575,11 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
                 // newer refresh, while the row provenance check below rejects
                 // the ordering where the new refresh has changed discovery but
                 // has not yet replaced the old row.
-                guard self.refreshToken == reloadRefreshToken else {
+                guard self.refreshToken == reloadRefreshToken,
+                      self.relationshipRevision == reloadSnapshot.relationshipRevision,
+                      Self.normalizedCursorAuthorityPath(for: UserDefaults.standard.string(forKey: PreferencesKey.Paths.cursorSessionsRootOverride) ?? "") == Self.normalizedCursorAuthorityPath(for: relationshipRoot),
+                      relationshipDiscovery.acpSessionsRootIdentity() == relationshipRootIdentity,
+                      relationshipProjection.isCurrent else {
                     self.recomputeNow()
                     return
                 }
@@ -536,12 +628,16 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
                     if invalidLiveACP {
                         self.allSessions.removeAll { $0.id == id && $0.surface == .acp }
                     }
+                    self.allSessions = Self.copyRelationships(from: relationshipProjection.sessions, to: self.allSessions)
+                    self.relationshipMetadata = relationshipProjection.metadata
+                    self.relationshipRevision = UUID()
                     self.recomputeNow()
                     return
                 }
                 let parsedMetadataWins = isACP
                 let currentTitleIsParsedMetadata = current.customTitle == current.lightweightTitle
-                let merged = Session(
+                let originalRelationship = current.removingCursorACPRelationship()
+                var merged = Session(
                     id: parsed.id,
                     source: parsed.source,
                     startTime: parsed.startTime ?? current.startTime,
@@ -555,19 +651,41 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
                     repoName: parsedMetadataWins ? parsed.repoName : current.repoName,
                     lightweightTitle: parsedMetadataWins ? parsed.lightweightTitle : (current.lightweightTitle ?? parsed.lightweightTitle),
                     lightweightCommands: current.lightweightCommands ?? parsed.lightweightCommands,
-                    parentSessionID: parsed.parentSessionID ?? current.parentSessionID,
-                    subagentType: parsed.subagentType ?? current.subagentType,
+                    isHousekeeping: parsed.isHousekeeping || current.isHousekeeping,
+                    codexInternalSessionIDHint: parsed.codexInternalSessionIDHint ?? current.codexInternalSessionIDHint,
+                    parentSessionID: parsed.parentSessionID ?? originalRelationship.parentSessionID,
+                    subagentType: parsed.subagentType ?? originalRelationship.subagentType,
+                    relationshipKind: parsed.relationshipKind ?? originalRelationship.relationshipKind,
                     customTitle: parsedMetadataWins && currentTitleIsParsedMetadata
                         ? parsed.customTitle
                         : (current.customTitle ?? parsed.customTitle),
+                    codexOriginator: parsed.codexOriginator ?? current.codexOriginator,
+                    codexSource: parsed.codexSource ?? current.codexSource,
+                    codexSurface: parsed.codexSurface ?? current.codexSurface,
                     originator: parsed.originator ?? current.originator,
                     originSource: parsed.originSource ?? current.originSource,
-                    surface: parsed.surface ?? current.surface
+                    surface: parsed.surface ?? current.surface,
+                    reasoningEffort: parsed.reasoningEffort ?? current.reasoningEffort,
+                    deletedAt: parsed.deletedAt ?? current.deletedAt
                 )
-                self.allSessions[currentIndex] = merged
+                merged.sourceSearchHasOmissions = parsed.sourceSearchHasOmissions
+                merged.cursorACPReferences = parsed.cursorACPReferences
+                merged.cursorSubagentEvidence = parsed.cursorSubagentEvidence
+                merged.sourceFileStat = parsed.sourceFileStat
+                merged.sourceStorageIdentity = parsed.sourceStorageIdentity ?? current.sourceStorageIdentity
+                merged.sourceStorageRevision = parsed.sourceStorageRevision ?? current.sourceStorageRevision
+                merged.sourceStorageDatabaseVersion = parsed.sourceStorageDatabaseVersion ?? current.sourceStorageDatabaseVersion
+                merged.sourcePreviewDigest = parsed.sourcePreviewDigest ?? current.sourcePreviewDigest
+                merged.isFavorite = current.isFavorite
+                var rows = self.allSessions
+                rows[currentIndex] = merged
+                self.relationshipMetadata = relationshipProjection.metadata
+                self.relationshipRevision = UUID()
+                self.allSessions = Self.copyRelationships(from: relationshipProjection.sessions, to: rows)
 
                 let filters: TranscriptFilters = .current(showTimestamps: false, showMeta: false)
-                let transcript = SessionTranscriptBuilder.buildPlainTerminalTranscript(session: merged, filters: filters, mode: .normal)
+                let published = self.allSessions.first(where: { $0.id == merged.id }) ?? merged
+                let transcript = SessionTranscriptBuilder.buildPlainTerminalTranscript(session: published, filters: filters, mode: .normal)
                 self.transcriptCache.set(merged.id, transcript: transcript)
                 self.recomputeNow()
             }
@@ -581,6 +699,93 @@ final class CursorSessionIndexer: ObservableObject, SessionIndexerProtocol, @unc
 #endif
 
     // MARK: - Merge Helpers
+
+    private struct RelationshipProjection {
+        let sessions: [Session]
+        let metadata: CursorChatMetaReader.RelationshipScan
+        let fileProofs: [String: SessionFileStat]
+        let parentProofs: [String: SessionFileStat]
+
+        var isCurrent: Bool {
+            metadata.isCurrent && fileProofs.allSatisfy { path, proof in
+                CursorChatMetaReader.safeRelationshipPath(URL(fileURLWithPath: path)) &&
+                    SessionFileStat.precise(from: URL(fileURLWithPath: path)) == proof
+            } && parentProofs.allSatisfy { path, proof in
+                CursorACPStoreReader.logicalFileStat(at: URL(fileURLWithPath: path)) == proof
+            }
+        }
+    }
+
+    private static func relationshipProjection(
+        sessions: [Session], customRoot: String?,
+        metadata: CursorChatMetaReader.RelationshipScan,
+        previous: [Session], unavailableParents: Set<String>
+    ) -> RelationshipProjection {
+        let discovery = CursorSessionDiscovery(customRoot: customRoot)
+        let roots = [discovery.sessionsRoot(), discovery.chatsRoot(), discovery.acpSessionsRoot()]
+            .map { CursorBackendDetector.normalizedSystemAliasPath($0.path) + "/" }
+        var fileProofs: [String: SessionFileStat] = [:]
+        var parentProofs: [String: SessionFileStat] = [:]
+        var eligible: Set<String> = []
+        var rows = sessions
+        for index in rows.indices {
+            var row = rows[index]
+            guard row.source == .cursor, let raw = CursorACPRelationshipResolver.rawID(row.id) else { continue }
+            let url = URL(fileURLWithPath: row.filePath)
+            let path = CursorBackendDetector.normalizedSystemAliasPath(url.path)
+            let archive = row.surface == .acp && SessionArchiveManager.shared.isArchivedPrimary(session: row)
+            guard discovery.isConfiguredRootCanonical(),
+                  archive || roots.contains(where: { path.hasPrefix($0) }) else { continue }
+            if row.surface == .acp, unavailableParents.contains(row.id), row.cursorACPReferences != nil {
+                // The upstream authority contract preserves a prior projection
+                // across an indeterminate root/store read. It cannot create a
+                // new edge: the resolver requires the same prior verified edge.
+                eligible.insert(row.filePath)
+                continue
+            }
+            guard
+                  CursorChatMetaReader.safeRelationshipPath(url),
+                  let proof = SessionFileStat.precise(from: url) else { continue }
+            if row.surface == .acp {
+                if row.cursorACPReferences == nil, archive,
+                   let hydrated = CursorACPStoreReader.parse(at: url) {
+                    row.cursorACPReferences = hydrated.cursorACPReferences
+                    row.cursorSubagentEvidence = hydrated.cursorSubagentEvidence
+                    row.sourceFileStat = hydrated.sourceFileStat
+                    row.sourceSearchHasOmissions = hydrated.sourceSearchHasOmissions
+                    rows[index] = row
+                }
+                guard row.cursorACPReferences != nil else { continue }
+                if !unavailableParents.contains(row.id), let stat = row.sourceFileStat {
+                    parentProofs[row.filePath] = stat
+                }
+            } else {
+                let pathID = url.lastPathComponent == "store.db"
+                    ? url.deletingLastPathComponent().lastPathComponent
+                    : url.deletingPathExtension().lastPathComponent
+                guard UUID(uuidString: pathID)?.uuidString.lowercased() == raw else { continue }
+            }
+            eligible.insert(row.filePath)
+            fileProofs[row.filePath] = proof
+        }
+        let unavailable = Set(unavailableParents.compactMap(CursorACPRelationshipResolver.rawID))
+        return RelationshipProjection(sessions: CursorACPRelationshipResolver.apply(
+            sessions: rows, metadata: metadata, eligiblePaths: eligible,
+            previous: previous, unavailableParents: unavailable),
+            metadata: metadata, fileProofs: fileProofs, parentProofs: parentProofs)
+    }
+
+    private static func copyRelationships(from projection: [Session], to rows: [Session]) -> [Session] {
+        let verified = Dictionary(projection.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return rows.map { row in
+            guard row.source == .cursor else { return row }
+            let base = row.removingCursorACPRelationship()
+            if let edge = verified[row.id], edge.cursorACPVerifiedChild, let parent = edge.parentSessionID {
+                return base.withCursorACPParent(parent)
+            }
+            return base
+        }
+    }
 
     /// Enrich a transcript-parsed session with chat DB metadata.
     private static func enrichSession(_ session: Session, with meta: CursorSessionMeta, knownProjectPaths: [String]) -> Session {
