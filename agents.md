@@ -221,3 +221,66 @@ These rules prevent regex over-matching and accidental data loss.
    direct hard deletes.
 7. Repo scripts that match-and-delete need positive and negative fixtures proving the
    matcher is literal, and CI should fail if a pattern change unexpectedly widens matches.
+
+## Local Fork Overlay
+
+This section exists only on this fork's `local/*` runtime branches. Never include it
+in an upstream PR. Before opening an upstream PR, refresh fork `main` and verify
+that the PR branch has no `agents.md` diff against it. Keep the lowercase filename;
+do not add `AGENTS.md` on this case-insensitive filesystem.
+
+### Branch roles and approval
+
+- `main` mirrors the approved upstream baseline. Keep it free of local patches and
+  fork rules.
+- `local/agent-sessions-runtime-patches` is the long-lived runtime branch. Build and
+  launch the local app only from this branch.
+- `pr/<topic>` starts from refreshed `main`. Cherry-pick only the product commits
+  intended for upstream; never open an upstream PR from `local/*`.
+- `agent/*` is for a single implementation or review task, not runtime use. Do not
+  add this overlay to those branches.
+- `rebuild/*` (or `refresh/*` when necessary) is temporary construction work; delete
+  it after use with explicit approval.
+- `backup/origin-main-pre-sync-<date>` and
+  `backup/origin-runtime-patches-pre-rebuild-<date>` preserve pre-rewrite tips.
+
+Branch/worktree creation, switching and deletion, commits, pushes, PRs, merges and
+deployment require explicit approval. These procedures do not grant approval.
+
+### Baseline sync and runtime rebuild
+
+Fast-forward `main` whenever possible. If it has diverged from upstream, first push
+the backup snapshot, then use
+`--force-with-lease=refs/heads/main:<old-SHA>` only after separate explicit approval.
+Never perform that rewrite without approval.
+
+Rebuild the runtime branch from the latest synchronized `main`, cherry-picking only
+the local commits still needed after checking overlap with upstream. Do not rebase
+the old runtime branch or merge upstream into it. Before any approved remote runtime
+rewrite, push its backup snapshot, then use `--force-with-lease` with the expected
+old remote SHA. No rewrite is authorized by this overlay itself.
+
+### Worktrees and local app
+
+Place every fork worktree at
+`/Users/tr/Workspace/agent-helpers/agent-sessions.worktrees/<branch-slug>`.
+The runtime worktree is
+`/Users/tr/Workspace/agent-helpers/agent-sessions.worktrees/local-runtime-patches`.
+Preserve existing worktrees and user changes, including `.agents/`.
+
+From the runtime worktree, build with:
+
+```sh
+xcodebuild -project AgentSessions.xcodeproj -scheme AgentSessions -configuration Debug -destination 'platform=macOS' -derivedDataPath .deriveddata-manual build
+```
+
+Then launch with:
+
+```sh
+killall AgentSessions 2>/dev/null; open .deriveddata-manual/Build/Products/Debug/AgentSessions.app
+```
+
+Never launch from derived data used for `xcodebuild test`; keep test and manual
+build artifacts separate. Do not overwrite the official app in `/Applications`
+without separate approval. Stop and report insufficient disk space; do not clean
+the disk without approval.
