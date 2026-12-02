@@ -63,16 +63,9 @@ final class CursorSessionDiscovery: SessionDiscovery {
     /// Cursor root whose own path resolves somewhere else.
     func isConfiguredRootCanonical() -> Bool {
         let root = CursorBackendDetector.cursorRoot(customRoot: customRoot)
-        let raw = root.standardizedFileURL.path
-        let resolved = root.resolvingSymlinksInPath().standardizedFileURL.path
-        if raw == resolved { return true }
-
-        for (alias, canonicalAlias) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
-            guard raw == alias || raw.hasPrefix(alias + "/") else { continue }
-            let rewritten = canonicalAlias + String(raw.dropFirst(alias.count))
-            if rewritten == resolved { return true }
-        }
-        return false
+        let raw = CursorBackendDetector.normalizedSystemAliasPath(root.path)
+        let resolved = CursorBackendDetector.normalizedSystemAliasPath(root.resolvingSymlinksInPath().path)
+        return raw == resolved
     }
 
     /// Discovers only canonical, non-symlink ACP stores.

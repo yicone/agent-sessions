@@ -16,6 +16,14 @@ final class CursorSessionParserTests: XCTestCase {
     }
 
     private func proto(_ field: UInt8, _ data: Data) -> Data {
+        var key = Int(field) << 3 | 2
+        var encodedKey: [UInt8] = []
+        repeat {
+            var byte = UInt8(key & 0x7f)
+            key >>= 7
+            if key > 0 { byte |= 0x80 }
+            encodedKey.append(byte)
+        } while key > 0
         var length = data.count
         var encodedLength: [UInt8] = []
         repeat {
@@ -24,7 +32,7 @@ final class CursorSessionParserTests: XCTestCase {
             if length > 0 { byte |= 0x80 }
             encodedLength.append(byte)
         } while length > 0
-        return Data([field << 3 | 2] + encodedLength) + data
+        return Data(encodedKey + encodedLength) + data
     }
 
     private func contentID(for data: Data) -> Data {
@@ -40,7 +48,9 @@ final class CursorSessionParserTests: XCTestCase {
         assistantText: String = "hello from assistant",
         stepMessages: [Data]? = nil,
         turnMessages: [Data]? = nil,
-        enableWAL: Bool = false
+        enableWAL: Bool = false,
+        referencedPaths: [String] = [],
+        rootMetadata: [String: Any] = [:]
     ) throws -> URL {
         let tempPath = NSTemporaryDirectory()
         let canonicalTempPath = tempPath.hasPrefix("/var/") ? "/private\(tempPath)" : tempPath
@@ -62,9 +72,10 @@ final class CursorSessionParserTests: XCTestCase {
         })
         let turns = turnMessages ?? [defaultTurnData]
         let turnIDs = turns.map(contentID(for:))
-        let rootData = turnIDs.reduce(into: Data()) { partial, turnID in
+        var rootData = turnIDs.reduce(into: Data()) { partial, turnID in
             partial.append(proto(8, turnID))
         }
+        for path in referencedPaths { rootData.append(proto(18, Data(path.utf8))) }
         let rootID = contentID(for: rootData)
         var defaultBlobs: [String: Data] = [
             rootID.hexString: rootData,
@@ -113,12 +124,14 @@ final class CursorSessionParserTests: XCTestCase {
             }
         }
 
-        let rootJSON = try JSONSerialization.data(withJSONObject: [
+        var header: [String: Any] = [
             "latestRootBlobId": rootBlobID ?? rootID.hexString,
             "agentId": rootAgentID ?? sessionID,
             "createdAt": 1_700_000_000,
             "name": "ACP fixture"
-        ])
+        ]
+        header.merge(rootMetadata) { _, new in new }
+        let rootJSON = try JSONSerialization.data(withJSONObject: header)
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         func insertMeta(_ key: String, _ value: String) throws {
             var statement: OpaquePointer?
@@ -4195,6 +4208,259 @@ final class CursorSessionIndexerTests: XCTestCase {
         )
         XCTAssertFalse(CursorSessionIndexer.isDBOnlySession(session),
                        "ACP store rows are searchable persisted transcripts, not legacy metadata-only rows")
+    }
+}
+
+extension CursorSessionParserTests {
+    private struct RelationshipFixture {
+        let parent: URL
+        let child: URL
+        let childDB: URL
+        let root: URL
+        let parentID: String
+        let childID: String
+    }
+
+    private func relationshipFixture(dbOnly: Bool = false, reference: Bool = true) throws -> RelationshipFixture {
+        let parentID = UUID().uuidString.lowercased()
+        let childID = UUID().uuidString.lowercased()
+        let parent = try writeTempACPStore(sessionID: parentID)
+        let root = parent.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let child = root.appendingPathComponent("projects/fixture/agent-transcripts/\(parentID)/subagents/\(childID).jsonl")
+        let childDB = root.appendingPathComponent("chats/hash/\(childID)/store.db")
+        try FileManager.default.createDirectory(at: childDB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let childStore = try writeTempACPStore(sessionID: childID, rootMetadata: ["subagentInfo": [
+            "parentAgentId": parentID, "rootParentAgentId": parentID, "toolCallId": "synthetic-call", "typeName": "worker"]])
+        defer { cleanupTemp(childStore) }
+        try FileManager.default.copyItem(at: childStore, to: childDB)
+        if !dbOnly {
+            try FileManager.default.createDirectory(at: child.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(#"{"role":"user","message":{"content":[{"type":"text","text":"synthetic child input"}]}}"#.utf8).write(to: child)
+        }
+        if reference {
+            let replacement = try writeTempACPStore(sessionID: parentID, referencedPaths: [child.path])
+            defer { cleanupTemp(replacement) }
+            try Data(contentsOf: replacement).write(to: parent, options: .atomic)
+        }
+        return RelationshipFixture(parent: parent, child: dbOnly ? childDB : child, childDB: childDB,
+            root: root, parentID: parentID, childID: childID)
+    }
+
+    private func changeRelationshipMetadata(_ dbURL: URL, transform: (inout [String: Any]) -> Void) throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='0'", -1, &statement, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        let hex = String(cString: try XCTUnwrap(sqlite3_column_text(statement, 0)))
+        sqlite3_finalize(statement)
+        let bytes = Array(hex.utf8)
+        let data = Data(stride(from: 0, to: bytes.count, by: 2).map {
+            UInt8(String(decoding: bytes[$0..<$0 + 2], as: UTF8.self), radix: 16)!
+        })
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        transform(&object)
+        let updated = try JSONSerialization.data(withJSONObject: object).hexString
+        XCTAssertEqual(sqlite3_prepare_v2(db, "UPDATE meta SET value=? WHERE key='0'", -1, &statement, nil), SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, updated, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+    }
+
+    @MainActor
+    private func withRelationshipIndexer(_ fixture: RelationshipFixture,
+                                         body: (CursorSessionIndexer) async throws -> Void) async throws {
+        let oldRoot = UserDefaults.standard.object(forKey: PreferencesKey.Paths.cursorSessionsRootOverride)
+        let oldEnabled = UserDefaults.standard.object(forKey: PreferencesKey.Agents.cursorEnabled)
+        UserDefaults.standard.set(fixture.root.path, forKey: PreferencesKey.Paths.cursorSessionsRootOverride)
+        UserDefaults.standard.set(true, forKey: PreferencesKey.Agents.cursorEnabled)
+        defer {
+            if let oldRoot { UserDefaults.standard.set(oldRoot, forKey: PreferencesKey.Paths.cursorSessionsRootOverride) }
+            else { UserDefaults.standard.removeObject(forKey: PreferencesKey.Paths.cursorSessionsRootOverride) }
+            if let oldEnabled { UserDefaults.standard.set(oldEnabled, forKey: PreferencesKey.Agents.cursorEnabled) }
+            else { UserDefaults.standard.removeObject(forKey: PreferencesKey.Agents.cursorEnabled) }
+            cleanupTemp(fixture.parent)
+        }
+        try await body(CursorSessionIndexer())
+    }
+
+    @MainActor
+    private func refreshRelationships(_ indexer: CursorSessionIndexer) async throws {
+        indexer.refresh(mode: .fullReconcile, trigger: .manual)
+        let deadline = Date().addingTimeInterval(10)
+        while indexer.isIndexing && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertFalse(indexer.isIndexing)
+    }
+
+    @MainActor
+    private func reloadRelationships(_ indexer: CursorSessionIndexer, id: String) async {
+        let changed = expectation(description: "relationship reload publishes")
+        var fulfilled = false
+        let subscription = indexer.$allSessions.dropFirst().sink { _ in
+            if !fulfilled { fulfilled = true; changed.fulfill() }
+        }
+        indexer.reloadSession(id: id, force: true, reason: .manualRefresh)
+        await fulfillment(of: [changed], timeout: 10)
+        subscription.cancel()
+    }
+
+    func testACPReferenceEvidenceComesFromRootSnapshotAndRespectsSearchBudget() throws {
+        let reference = "/synthetic/projects/p/agent-transcripts/\(UUID().uuidString)/subagents/\(UUID().uuidString).jsonl"
+        let url = try writeTempACPStore(referencedPaths: [reference])
+        defer { cleanupTemp(url) }
+        let session = try XCTUnwrap(CursorACPStoreReader.parse(at: url))
+        XCTAssertEqual(session.cursorACPReferences, [reference])
+        XCTAssertNotNil(session.sourceFileStat)
+        XCTAssertEqual(session.sourceFileStat, CursorACPStoreReader.logicalFileStat(at: url),
+            "an unchanged source must match the descriptor-bound authority proof")
+        XCTAssertFalse(session.events.contains { $0.text?.contains(reference) == true })
+        XCTAssertThrowsError(try CursorACPStoreReader.parseSearchSnapshot(at: url,
+            expectedSessionID: session.id, remainingPayloadBytes: 1))
+    }
+
+    func testRelationshipScanKeepsInvalidIdentityAndConflictingHeaders() throws {
+        let fixture = try relationshipFixture()
+        defer { cleanupTemp(fixture.parent) }
+        var scan = CursorChatMetaReader.scanRelationshipMeta(customRoot: fixture.root.path)
+        XCTAssertTrue(scan.isCurrent)
+        if case .valid = scan.evidence(for: fixture.childID).first {} else { XCTFail("valid child header") }
+        try changeRelationshipMetadata(fixture.childDB) { $0["agentId"] = UUID().uuidString }
+        XCTAssertFalse(scan.isCurrent)
+        scan = CursorChatMetaReader.scanRelationshipMeta(customRoot: fixture.root.path)
+        XCTAssertEqual(scan.evidence(for: fixture.childID), [.invalid])
+    }
+
+    func testRelationshipScanRejectsSymlinkedChildStore() throws {
+        let fixture = try relationshipFixture()
+        defer { cleanupTemp(fixture.parent) }
+        let target = fixture.childDB.appendingPathExtension("real")
+        try FileManager.default.moveItem(at: fixture.childDB, to: target)
+        try FileManager.default.createSymbolicLink(at: fixture.childDB, withDestinationURL: target)
+        let scan = CursorChatMetaReader.scanRelationshipMeta(customRoot: fixture.root.path)
+        XCTAssertEqual(scan.evidence(for: fixture.childID), [.invalid])
+        XCTAssertTrue(scan.metadata.isEmpty)
+    }
+
+    @MainActor
+    func testRelationshipRefreshAndJSONLReloadKeepNamespacedParentAndRevokeInvalidEvidence() async throws {
+        let fixture = try relationshipFixture()
+        try await withRelationshipIndexer(fixture) { indexer in
+            try await refreshRelationships(indexer)
+            let parent = "cursor-acp:" + fixture.parentID
+            XCTAssertEqual(indexer.allSessions.first { $0.id == fixture.childID }?.parentSessionID, parent)
+            await reloadRelationships(indexer, id: fixture.childID)
+            var child = try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID })
+            XCTAssertEqual(child.parentSessionID, parent)
+            XCTAssertEqual(child.relationshipKind, .subagent)
+            XCTAssertEqual(child.subagentType, "subagent")
+            XCTAssertFalse(child.events.isEmpty)
+            try changeRelationshipMetadata(fixture.childDB) { $0["subagentInfo"] = ["parentAgentId": fixture.parentID] }
+            await reloadRelationships(indexer, id: fixture.childID)
+            child = try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID })
+            XCTAssertFalse(child.cursorACPVerifiedChild)
+            XCTAssertEqual(child.parentSessionID, fixture.parentID, "restore original JSONL relationship")
+            try await refreshRelationships(indexer)
+            XCTAssertFalse(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+        }
+    }
+
+    @MainActor
+    func testRelationshipDBOnlyChildHydratesAndRevokesAfterParentDeletion() async throws {
+        let fixture = try relationshipFixture(dbOnly: true)
+        try await withRelationshipIndexer(fixture) { indexer in
+            try await refreshRelationships(indexer)
+            XCTAssertTrue(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            await reloadRelationships(indexer, id: fixture.childID)
+            XCTAssertEqual(indexer.allSessions.first { $0.id == fixture.childID }?.parentSessionID, "cursor-acp:" + fixture.parentID)
+            try FileManager.default.removeItem(at: fixture.parent.deletingLastPathComponent())
+            await reloadRelationships(indexer, id: fixture.childID)
+            let child = try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID })
+            XCTAssertFalse(child.cursorACPVerifiedChild)
+            XCTAssertNil(child.parentSessionID)
+            try await refreshRelationships(indexer)
+            XCTAssertNil(indexer.allSessions.first { $0.id == fixture.childID }?.parentSessionID)
+        }
+    }
+
+    @MainActor
+    func testRelationshipUnavailableRootRetainsPreviouslyVerifiedEdgeThenEmptyRootRevokes() async throws {
+        let fixture = try relationshipFixture(dbOnly: true)
+        try await withRelationshipIndexer(fixture) { indexer in
+            try await refreshRelationships(indexer)
+            let root = fixture.root.appendingPathComponent("acp-sessions")
+            let moved = fixture.root.appendingPathComponent("held-acp-sessions")
+            try FileManager.default.moveItem(at: root, to: moved)
+            try Data("unavailable".utf8).write(to: root)
+            try await refreshRelationships(indexer)
+            XCTAssertTrue(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            try FileManager.default.removeItem(at: root)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            try await refreshRelationships(indexer)
+            XCTAssertFalse(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+        }
+    }
+
+    @MainActor
+    func testRelationshipUnavailableMetadataRetainsDBOnlyChildThenInvalidityRevokes() async throws {
+        let fixture = try relationshipFixture(dbOnly: true, reference: false)
+        try await withRelationshipIndexer(fixture) { indexer in
+            try await refreshRelationships(indexer)
+            XCTAssertTrue(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            var lock: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(fixture.childDB.path, &lock), SQLITE_OK)
+            defer { sqlite3_close(lock) }
+            XCTAssertEqual(sqlite3_exec(lock, "BEGIN EXCLUSIVE", nil, nil, nil), SQLITE_OK)
+            try await refreshRelationships(indexer)
+            XCTAssertTrue(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            XCTAssertEqual(sqlite3_exec(lock, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+            try changeRelationshipMetadata(fixture.childDB) { $0["subagentInfo"] = NSNull() }
+            try await refreshRelationships(indexer)
+            XCTAssertFalse(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+        }
+    }
+
+    @MainActor
+    func testRelationshipParentReloadRevokesDependentChildrenWhenHeaderBecomesInvalid() async throws {
+        let fixture = try relationshipFixture()
+        try await withRelationshipIndexer(fixture) { indexer in
+            try await refreshRelationships(indexer)
+            XCTAssertTrue(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            try changeRelationshipMetadata(fixture.parent) { $0["agentId"] = "invalid" }
+            await reloadRelationships(indexer, id: "cursor-acp:" + fixture.parentID)
+            XCTAssertFalse(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            XCTAssertNil(indexer.allSessions.first { $0.id == "cursor-acp:" + fixture.parentID })
+        }
+    }
+
+    @MainActor
+    func testRelationshipConfirmedMetadataDeletionRevokesWithoutPermanentOutageRetention() async throws {
+        let fixture = try relationshipFixture(reference: false)
+        try await withRelationshipIndexer(fixture) { indexer in
+            try await refreshRelationships(indexer)
+            XCTAssertTrue(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            try FileManager.default.removeItem(at: fixture.childDB)
+            try await refreshRelationships(indexer)
+            XCTAssertFalse(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            await reloadRelationships(indexer, id: fixture.childID)
+            XCTAssertFalse(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+        }
+    }
+
+    @MainActor
+    func testRelationshipRootSwitchDropsPreviouslyVerifiedChildren() async throws {
+        let fixture = try relationshipFixture()
+        let replacement = temporarySupportRoot("RelationshipReplacement")
+        defer { cleanupTemp(replacement) }
+        try FileManager.default.createDirectory(at: replacement.appendingPathComponent("acp-sessions"), withIntermediateDirectories: true)
+        try await withRelationshipIndexer(fixture) { indexer in
+            try await refreshRelationships(indexer)
+            XCTAssertTrue(try XCTUnwrap(indexer.allSessions.first { $0.id == fixture.childID }).cursorACPVerifiedChild)
+            UserDefaults.standard.set(replacement.path, forKey: PreferencesKey.Paths.cursorSessionsRootOverride)
+            try await refreshRelationships(indexer)
+            XCTAssertNil(indexer.allSessions.first { $0.id == fixture.childID })
+            XCTAssertNil(indexer.allSessions.first { $0.id == "cursor-acp:" + fixture.parentID })
+        }
     }
 }
 

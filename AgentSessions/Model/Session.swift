@@ -3,6 +3,20 @@ import Foundation
 import Darwin
 #endif
 
+struct CursorSubagentInfo: Hashable, Sendable {
+    let parentAgentID: String
+    let rootParentAgentID: String
+    let toolCallID: String
+    let typeName: String
+}
+
+enum CursorSubagentEvidence: Equatable, Sendable {
+    case absent
+    case valid(CursorSubagentInfo)
+    case invalid
+    case unavailable
+}
+
 /// A compact filesystem proof used by discovery and parser handoffs.
 ///
 /// This value lives with the session model because lightweight logic-test targets compile
@@ -268,9 +282,52 @@ public struct Session: Identifiable, Equatable, Codable, Sendable {
     public let reasoningEffort: String?
 
     // Subagent hierarchy
-    public let parentSessionID: String?   // Raw ID of parent session (UUID for Claude/Codex, ses_ID for OpenCode)
-    public let subagentType: String?      // e.g. "Explore", "review", "thread_spawn", "general"
-    public let relationshipKind: SessionRelationshipKind?
+    public private(set) var parentSessionID: String?   // Source ID; Cursor ACP uses its namespaced ID.
+    public private(set) var subagentType: String?      // e.g. "Explore", "review", "thread_spawn", "general"
+    public private(set) var relationshipKind: SessionRelationshipKind?
+
+    // Runtime-only evidence from the same protected ACP snapshot as the events.
+    // Nil means no snapshot evidence, not an authoritative empty reference list.
+    internal var cursorACPReferences: [String]? = nil
+    internal var cursorSubagentEvidence: CursorSubagentEvidence? = nil
+    internal var cursorACPVerifiedChild = false
+    internal struct CursorRelationshipBase: Sendable {
+        let parent: String?
+        let type: String?
+        let kind: SessionRelationshipKind?
+    }
+    internal var cursorRelationshipBase: CursorRelationshipBase? = nil
+
+    /// Value-copy projection: all unrelated fields and runtime proofs survive.
+    internal func removingCursorACPRelationship() -> Session {
+        var copy = self
+        if let base = cursorRelationshipBase {
+            copy.parentSessionID = base.parent
+            copy.subagentType = base.type
+            copy.relationshipKind = base.kind
+        } else if source == .cursor, relationshipKind != .sideChat,
+                  parentSessionID?.hasPrefix("cursor-acp:") == true {
+            // Old hydrated/cache rows contain displayed IDs, not evidence.
+            // Their derived edge must be re-proven before it can reappear.
+            copy.parentSessionID = nil
+            copy.subagentType = nil
+            copy.relationshipKind = nil
+        }
+        copy.cursorRelationshipBase = nil
+        copy.cursorACPVerifiedChild = false
+        return copy
+    }
+
+    internal func withCursorACPParent(_ parent: String) -> Session {
+        var copy = removingCursorACPRelationship()
+        copy.cursorRelationshipBase = CursorRelationshipBase(
+            parent: copy.parentSessionID, type: copy.subagentType, kind: copy.relationshipKind)
+        copy.parentSessionID = parent
+        copy.subagentType = "subagent"
+        copy.relationshipKind = .subagent
+        copy.cursorACPVerifiedChild = true
+        return copy
+    }
     public var effectiveRelationshipKind: SessionRelationshipKind {
         relationshipKind ?? ((parentSessionID != nil || subagentType != nil) ? .subagent : .root)
     }

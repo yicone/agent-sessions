@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Cursor: associate ACP subagents only from complete, consistent lineage metadata or unique explicit transcript references. Refresh and focused reload revalidate these relationships, revoke invalid evidence, and preserve verified edges across temporary source outages.
+
 ### Bug Fixes
 
 - Refresh removes stale search and Analytics entries for Codex and Claude transcripts that were moved or deleted. Disconnected folders keep their index entries. Reported by @nostitos in #98.
