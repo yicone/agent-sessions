@@ -7,6 +7,7 @@ public enum SessionInfoMetadataSanitizer {
     private struct CachedRowTitle {
         let revision: UUID
         let providerOverride: String?
+        let verifiedChild: Bool
         let title: String?
     }
 
@@ -54,19 +55,30 @@ public enum SessionInfoMetadataSanitizer {
         let key = session.id as NSString
         if let cached = rowTitles.object(forKey: key),
            cached.revision == session.contentRevision,
-           cached.providerOverride == override {
+           cached.providerOverride == override,
+           cached.verifiedChild == session.cursorACPVerifiedChild {
             return cached.title
         }
         let title = cleanRowTitle(for: session, override: override)
         rowTitles.setObject(
-            CachedRowTitle(revision: session.contentRevision, providerOverride: override, title: title),
+            CachedRowTitle(
+                revision: session.contentRevision,
+                providerOverride: override,
+                verifiedChild: session.cursorACPVerifiedChild,
+                title: title),
             forKey: key
         )
         return title
     }
 
     private static func cleanRowTitle(for session: Session, override: String?) -> String? {
-        for candidate in [override, session.customTitle, session.lightweightTitle] {
+        if let override, let clean = title(override, source: session.source) {
+            return clean
+        }
+        if let derived = CursorACPChildTitle.displayFallback(for: session) {
+            return derived
+        }
+        for candidate in [session.customTitle, session.lightweightTitle] {
             if let clean = title(candidate, source: session.source) { return clean }
         }
         if session.source == .codex {
