@@ -77,6 +77,43 @@ final class CursorACPChildTitleTests: XCTestCase {
         XCTAssertEqual(SessionInfoMetadataSanitizer.rowTitle(for: child), "use <file> now")
     }
 
+    func testPaddedDefaultNameKeepsStoredTitle() {
+        let variants = [" New Agent ", "New Agent\n", "\tNew Agent", "New Agent\t", "New Agent \t"]
+        for raw in variants {
+            let verified = session(
+                customTitle: raw,
+                lightweightTitle: raw,
+                userText: wrapped,
+                path: "/tmp/child/store.db",
+                verified: true)
+            let existing = session(
+                customTitle: raw,
+                lightweightTitle: raw,
+                userText: wrapped,
+                path: "/tmp/child/store.db",
+                verified: false)
+            XCTAssertEqual(verified.customTitle, raw)
+            XCTAssertEqual(verified.listTitle, existing.listTitle, raw.debugDescription)
+            XCTAssertEqual(
+                SessionInfoMetadataSanitizer.rowTitle(for: verified),
+                SessionInfoMetadataSanitizer.rowTitle(for: existing),
+                raw.debugDescription)
+            XCTAssertNotEqual(verified.listTitle, "ship the parser", raw.debugDescription)
+        }
+
+        let lightweightOnly = session(
+            customTitle: nil,
+            lightweightTitle: " New Agent ",
+            userText: wrapped,
+            path: "/tmp/child/store.db",
+            verified: true)
+        XCTAssertEqual(lightweightOnly.listTitle, "New Agent")
+        XCTAssertNotEqual(lightweightOnly.listTitle, "ship the parser")
+
+        let exact = verifiedChild(title: "New Agent", userText: wrapped, path: "/tmp/child/store.db")
+        XCTAssertEqual(exact.listTitle, "ship the parser")
+    }
+
     func testCustomNameAndLightweightTitleStay() {
         let custom = verifiedChild(title: "Ship the parser", userText: wrapped, path: "/tmp/child/store.db")
         XCTAssertEqual(custom.listTitle, "Ship the parser")

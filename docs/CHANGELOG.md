@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 - Cursor: associate ACP subagents only from complete, consistent lineage metadata or unique explicit transcript references. Refresh and focused reload revalidate these relationships, revoke invalid evidence, and preserve verified edges across temporary source outages.
-- Cursor ACP subagents that are still named New Agent show the first line of their user query. A custom name stays, and an unclosed reminder or timestamp keeps the stored name.
+- Cursor ACP subagents whose stored name is exactly New Agent show the first line of their user query. Surrounding spaces, tabs, or a trailing newline keep the stored name, as do a custom name and an unclosed reminder or timestamp.
 
 ### Bug Fixes
 

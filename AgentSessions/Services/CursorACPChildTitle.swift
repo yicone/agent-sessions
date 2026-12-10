@@ -34,11 +34,13 @@ enum CursorACPChildTitle {
         return truncate(collapsed)
     }
 
+    /// The stored name is compared exactly. Trimming would treat a padded
+    /// "New Agent" as the default and replace a name the user kept.
     private static func storedName(of session: Session) -> String? {
-        if let custom = session.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+        if let custom = session.customTitle, !custom.isEmpty {
             return custom
         }
-        if let light = session.lightweightTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !light.isEmpty {
+        if let light = session.lightweightTitle, !light.isEmpty {
             return light
         }
         return nil
