@@ -732,6 +732,9 @@ public struct Session: Identifiable, Equatable, Codable, Sendable {
     // Lightweight title for high-frequency list rendering/sorting paths.
     // Avoids expensive preamble heuristics that are better suited for detail views.
     public var listTitle: String {
+        if let derived = CursorACPChildTitle.displayFallback(for: self) {
+            return derived
+        }
         if let custom = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             return custom
         }
